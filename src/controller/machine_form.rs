@@ -4,6 +4,7 @@ use lc_core::Charset;
 
 use super::options;
 use super::{ids, Field, FieldKind, FieldValue, FormSpec, FormValues};
+use crate::model::clock;
 use crate::model::keystore::KeyInfo;
 use crate::model::machines::{Machine, Password, Service, ServiceKind};
 use crate::model::secrets;
@@ -306,6 +307,13 @@ pub fn form(m: &Machine, keys: &[KeyInfo]) -> FormSpec {
             FieldKind::Text(m.idle_logoff_mins.map(|v| v.to_string()).unwrap_or_default()),
             "Empty as in Options; 0 never for this machine.",
         ),
+        field(
+            ids::MS_CLOCK,
+            "Machine's clock (SMB)",
+            FieldKind::Text(m.clock_offset_mins.map(clock::offset_text).unwrap_or_default()),
+            "For servers that list their local time (Windows 9x), such as -05:00. Empty: what the \
+             machine says, else this computer's zone. Check the machine's clock (tab menu) sets it.",
+        ),
     ];
     FormSpec {
         purpose: PURPOSE,
@@ -374,6 +382,7 @@ pub fn validate(v: &FormValues) -> Result<(), String> {
     number(v.text(ids::MS_GID), "gid")?;
     own_count(v.text(ids::MS_KEEPALIVE))?;
     own_count(v.text(ids::MS_IDLE_LOGOFF))?;
+    clock::parse_offset(v.text(ids::MS_CLOCK))?;
     if v.check(ids::MS_OS_STORE) && v.text(ids::MS_PASSWORD).is_empty() {
         return Err(format!(
             "Type the password to keep it in {}.",
@@ -459,6 +468,7 @@ pub fn apply(m: &mut Machine, v: &FormValues, keys: &[KeyInfo]) -> Result<(), St
     m.resume_queue = own_auto(v.choice(ids::MS_RESUME_QUEUE));
     m.keepalive_secs = own_count(v.text(ids::MS_KEEPALIVE))?;
     m.idle_logoff_mins = own_count(v.text(ids::MS_IDLE_LOGOFF))?;
+    m.clock_offset_mins = clock::parse_offset(v.text(ids::MS_CLOCK))?;
     Ok(())
 }
 

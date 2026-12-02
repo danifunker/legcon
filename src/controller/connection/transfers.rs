@@ -444,6 +444,7 @@ impl ConnectionController {
             Direction::Download => format!("{what} from {}", self.machine.name),
             Direction::Upload => format!("{what} to {}", self.machine.name),
         };
+        let clock = self.clock();
         let job = self.sessions.run(
             &self.machine.id,
             format!("Looking at {label}"),
@@ -457,6 +458,7 @@ impl ConnectionController {
                         local_dir: &local_dir,
                         picks: &picks,
                         sizes: &sizes,
+                        clock,
                     },
                     ctx,
                 )
@@ -1025,14 +1027,14 @@ impl ConnectionController {
                 }
                 break;
             }
-            let (mode, sum) = (e.mode(), self.xfer.prefs.checksum);
+            let (mode, sum, clock) = (e.mode(), self.xfer.prefs.checksum, self.clock());
             let item = e.item;
             let label = format!("{} {}", self.direction_text(item.dir), item.name());
             let job = self.sessions.run(
                 &self.machine.id,
                 label,
                 Arc::clone(&self.notify),
-                move |fs, ctx| match transfer::copy_item(fs, &item, mode, sum, ctx) {
+                move |fs, ctx| match transfer::copy_item(fs, &item, mode, sum, clock, ctx) {
                     Ok(c) => Ok(Ok(c)),
                     // A dead link fails the job, so the session manager sees it and stops the queue.
                     Err(e) if e.downcast_ref::<Cancelled>().is_some() || suspect(&e) => Err(e),

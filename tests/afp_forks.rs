@@ -42,6 +42,7 @@ fn try_run(
             local_dir: &local,
             picks: &picks,
             sizes: &[None],
+            clock: Default::default(),
         };
         copy(&mut *s.lock().unwrap(), &b, true, ctx)
     });

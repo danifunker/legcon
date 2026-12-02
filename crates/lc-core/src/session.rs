@@ -123,6 +123,12 @@ pub trait FileSession: Connection {
         None
     }
 
+    /// How many minutes the machine's own clock is ahead of UTC, where the protocol says
+    /// (SMB's negotiation): for times its listings give without a zone (`LocalUnknownZone`).
+    fn clock_offset(&self) -> Option<i32> {
+        None
+    }
+
     /// Whether the protocol keeps Finder info and resource forks (AFP), so they can travel.
     fn keeps_mac_extras(&self) -> bool {
         false

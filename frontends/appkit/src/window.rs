@@ -1617,7 +1617,7 @@ fn file_menu(side: Side) {
 
 /// A right-click on tab `tab` of the strip: its colour, key login, rsh trust, settings, close.
 pub fn tab_menu(tab: usize) {
-    let Some((mtm, id, current, keys, rsh)) = with(|s| {
+    let Some((mtm, id, current, keys, rsh, clock)) = with(|s| {
         let t = s.app.tab(tab.checked_sub(FIRST_CONN)?)?;
         Some((
             s.mtm,
@@ -1625,6 +1625,7 @@ pub fn tab_menu(tab: usize) {
             t.color(),
             t.can_set_up_key_login(),
             (t.can_set_up_rsh_trust(), t.can_check_rsh()),
+            t.can_check_clock(),
         ))
     })
     .flatten() else {
@@ -1645,6 +1646,7 @@ pub fn tab_menu(tab: usize) {
         Entry::item("Set up key login...", keys),
         Entry::item("Set up rsh trust...", rsh.0),
         Entry::item("Check rsh from the machine's side", rsh.1),
+        Entry::item("Check the machine's clock", clock),
         Entry::item("Settings...", true),
         Entry::item("Close tab (logs off)", true),
     ]);
@@ -1654,8 +1656,9 @@ pub fn tab_menu(tab: usize) {
         Some(c) if c == n + 1 => dispatch(app::Action::Conn(i, conn::Action::SetUpKeyLogin)),
         Some(c) if c == n + 2 => dispatch(app::Action::Conn(i, conn::Action::SetUpRshTrust)),
         Some(c) if c == n + 3 => dispatch(app::Action::Conn(i, conn::Action::CheckRsh)),
-        Some(c) if c == n + 4 => dispatch(app::Action::EditMachine(id)),
-        Some(c) if c == n + 5 => dispatch(app::Action::CloseTab(i)),
+        Some(c) if c == n + 4 => dispatch(app::Action::Conn(i, conn::Action::CheckClock)),
+        Some(c) if c == n + 5 => dispatch(app::Action::EditMachine(id)),
+        Some(c) if c == n + 6 => dispatch(app::Action::CloseTab(i)),
         _ => {}
     }
 }

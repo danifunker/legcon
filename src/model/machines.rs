@@ -348,6 +348,10 @@ pub struct Machine {
     pub keepalive_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_logoff_mins: Option<u64>,
+    /// The machine's clock ahead of UTC in minutes (measured or typed), for listings that
+    /// give its local time; unset takes what the machine says, else this computer's zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_offset_mins: Option<i32>,
 }
 
 fn yes() -> bool {
@@ -473,6 +477,7 @@ impl Machine {
             resume_queue: None,
             keepalive_secs: None,
             idle_logoff_mins: None,
+            clock_offset_mins: None,
         }
     }
 

@@ -147,6 +147,8 @@ pub enum Action {
     PathTyped(Side, String),
     /// The pane's Back button: the folder it showed before.
     Back(Side),
+    /// Write a test file to learn the machine's clock offset (tab menu), and keep it.
+    CheckClock,
     /// A click on a pane's column header: sort by it, or the other way if it already is.
     SortBy(Side, super::SortBy),
     Connect,
@@ -433,6 +435,9 @@ pub struct ConnectionController {
     rsh_choices: Vec<RshChoice>,
     /// The machine's services after "Use FTP instead", once, for the machine store.
     services_changed: Option<Vec<Service>>,
+    /// The machine's clock offset as Check the machine's clock found it, for the machine store.
+    clock_changed: Option<Option<i32>>,
+    clock_job: Option<Job<crate::model::clock::Measured>>,
     shell: Option<TermSession>,
     shell_open: Option<Job<TermSession>>,
     shell_close: Option<Job<()>>,
@@ -567,6 +572,8 @@ impl ConnectionController {
             rsh_job: None,
             rsh_choices: Vec::new(),
             services_changed: None,
+            clock_changed: None,
+            clock_job: None,
             shell: None,
             shell_open: None,
             shell_close: None,
@@ -775,6 +782,76 @@ impl ConnectionController {
     /// The machine's services after a change made here, once, for the machine store.
     pub(crate) fn take_services_change(&mut self) -> Option<Vec<Service>> {
         self.services_changed.take()
+    }
+
+    /// A clock offset Check the machine's clock found, once, for the machine store.
+    pub(crate) fn take_clock_change(&mut self) -> Option<Option<i32>> {
+        self.clock_changed.take()
+    }
+
+    /// Whether Check the machine's clock can run: an SMB machine, connected, inside a share.
+    pub fn can_check_clock(&self) -> bool {
+        self.machine.file_service().map(|s| s.kind) == Some(ServiceKind::Smb)
+            && self.can_disconnect()
+            && self.clock_job.is_none()
+            && self.remote_dir.as_ref().is_some_and(|d| !d.is_root())
+    }
+
+    /// Write a test file in the remote folder to learn the machine's clock (D53).
+    fn check_clock(&mut self) -> Vec<Effect> {
+        if !self.can_check_clock() {
+            return vec![Effect::Message(format!(
+                "Open a folder on {} you can write to, then check its clock.",
+                self.machine.name
+            ))];
+        }
+        let Some(dir) = self.remote_dir.clone() else {
+            return Vec::new();
+        };
+        self.clock_job = Some(self.sessions.run(
+            &self.machine.id,
+            format!("Check the clock of {}", self.machine.name),
+            Arc::clone(&self.notify),
+            move |fs, ctx| {
+                ctx.set_phase("Writing a test file to read its time");
+                crate::model::clock::measure(fs, &dir)
+            },
+        ));
+        Vec::new()
+    }
+
+    /// What the clock check found, in words; a local clock's offset is kept for the machine.
+    fn clock_checked(&mut self, r: Result<crate::model::clock::Measured, String>) -> Effect {
+        use crate::model::clock::{offset_text, Measured};
+        let name = self.machine.name.clone();
+        let skew = |s: i64| match s {
+            s if s.abs() < 60 => String::new(),
+            s if s > 0 => format!(" Its clock is also {} min fast.", s / 60),
+            s => format!(" Its clock is also {} min slow.", -s / 60),
+        };
+        Effect::Message(match r {
+            Err(e) => format!(
+                "Could not check the clock of {name}: {e}. Its offset can be typed in its settings."
+            ),
+            Ok(Measured::Exact { skew_secs }) => format!(
+                "{name} gives exact (UTC) times for its files, so downloads keep them as they are; \
+                 nothing to set.{}",
+                skew(skew_secs)
+            ),
+            Ok(Measured::Local {
+                ahead_mins,
+                skew_secs,
+            }) => {
+                self.machine.clock_offset_mins = Some(ahead_mins);
+                self.clock_changed = Some(Some(ahead_mins));
+                format!(
+                    "{name} gives its files its own local time, {}. Downloads now turn that into \
+                     this computer's time; saved in its settings.{}",
+                    offset_text(ahead_mins),
+                    skew(skew_secs)
+                )
+            }
+        })
     }
 
     /// rsh refused the file connection: say why, and offer the ways on.
@@ -1862,6 +1939,14 @@ impl ConnectionController {
         self.list_remote();
     }
 
+    /// How the machine's own clock times become UTC on download (D53): SMB for now.
+    pub(super) fn clock(&self) -> transfer::Clock {
+        transfer::Clock {
+            convert: self.machine.file_service().map(|s| s.kind) == Some(ServiceKind::Smb),
+            ahead_mins: self.machine.clock_offset_mins,
+        }
+    }
+
     /// Whether a pane has a folder to go back to (its Back button).
     pub fn can_go_back(&self, side: Side) -> bool {
         match side {
@@ -2149,6 +2234,7 @@ impl Controller for ConnectionController {
                 }
             }
             Action::Back(side) => self.go_back(side),
+            Action::CheckClock => return self.check_clock(),
             Action::LocalOpen(name) if name == PARENT_ROW => {
                 return super::Controller::apply(self, Action::LocalUp)
             }
@@ -2648,6 +2734,10 @@ impl Controller for ConnectionController {
         }
         if refresh.1 && self.list_job.is_none() {
             self.list_remote();
+        }
+        if let Some(r) = self.clock_job.as_ref().and_then(job_outcome) {
+            self.clock_job = None;
+            out.push(self.clock_checked(r));
         }
         if let Some(r) = self.rsh_job.as_ref().and_then(job_outcome) {
             self.rsh_job = None;
@@ -4249,6 +4339,75 @@ mod tests {
             c.recent.len(),
             recent,
             "a folder that failed is not a recent place"
+        );
+    }
+
+    #[test]
+    fn checking_an_smb_machines_clock_keeps_its_offset_and_downloads_use_it() {
+        use lc_core::TimePrecision::{Exact, LocalUnknownZone};
+        let home = tempfile::tempdir().unwrap();
+        let (mut c, fs) = droppable(home.path());
+        assert!(!c.can_check_clock(), "only for SMB machines");
+        c.machine.services[0].kind = ServiceKind::Smb;
+        assert!(c.can_check_clock());
+        // A Windows 9x machine: its local clock, five hours behind UTC and 40 s slow.
+        *fs.clock.lock().unwrap() = Some((-5 * 3600 - 40, LocalUnknownZone));
+        c.apply(Action::CheckClock);
+        let mut out = Vec::new();
+        for _ in 0..400 {
+            out.extend(c.tick());
+            if c.clock_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            matches!(&out[..], [Effect::Message(m)] if m.contains("UTC-05:00") && m.contains("saved")),
+            "{out:?}"
+        );
+        assert_eq!(c.machine.clock_offset_mins, Some(-300));
+        assert_eq!(c.take_clock_change(), Some(Some(-300)));
+        assert!(
+            !lc_core::FileSession::list(
+                &mut fs.clone(),
+                &RemotePath::parse(lc_core::PathStyle::Unix, "/export/home/dani")
+            )
+            .unwrap()
+            .iter()
+            .any(|e| e.name.starts_with("legcon-clock")),
+            "the test file is gone"
+        );
+        // A download of a file it lists at 10:00 its time lands at 15:00 UTC.
+        let clock = c.clock();
+        let t = lc_core::Timestamp {
+            unix: 36_000,
+            precision: LocalUnknownZone,
+        };
+        assert_eq!(clock.utc(&fs, t), 36_000 + 5 * 3600);
+        assert_eq!(
+            clock.utc(
+                &fs,
+                lc_core::Timestamp {
+                    unix: 36_000,
+                    precision: Exact
+                }
+            ),
+            36_000
+        );
+        // An XP machine gives exact times: nothing to set.
+        *fs.clock.lock().unwrap() = Some((0, Exact));
+        c.apply(Action::CheckClock);
+        let mut out = Vec::new();
+        for _ in 0..400 {
+            out.extend(c.tick());
+            if c.clock_job.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            matches!(&out[..], [Effect::Message(m)] if m.contains("exact")),
+            "{out:?}"
         );
     }
 }

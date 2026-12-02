@@ -285,6 +285,17 @@ impl MachinesController {
     }
 
     /// A machine's services in a new order (the first that serves files is used for them).
+    /// A machine's clock offset, measured by Check the machine's clock (D53).
+    pub fn set_clock_offset(&mut self, id: &str, mins: Option<i32>) -> Result<(), String> {
+        match self.store.get_mut(id) {
+            Some(m) if m.clock_offset_mins != mins => {
+                m.clock_offset_mins = mins;
+                self.save()
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn set_services(
         &mut self,
         id: &str,

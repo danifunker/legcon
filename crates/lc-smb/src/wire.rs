@@ -235,6 +235,11 @@ pub fn cstr(b: &[u8], at: usize) -> (&[u8], usize) {
 }
 
 /// Seconds since 1970 from a DOS date and time (local time; the server's zone is not known).
+/// Seconds since 1970 from a FILETIME (100 ns steps since 1601, UTC); none for 0.
+pub fn filetime(ft: u64) -> Option<i64> {
+    (ft != 0).then(|| (ft / 10_000_000) as i64 - 11_644_473_600)
+}
+
 pub fn dos_time(date: u16, time: u16) -> Option<i64> {
     let (y, m, d) = (
         1980 + i64::from(date >> 9),

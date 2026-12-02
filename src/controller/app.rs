@@ -299,6 +299,11 @@ impl AppController {
                 out.push(Effect::Message(e));
             }
         }
+        if let Some(mins) = tab.take_clock_change() {
+            if let Err(e) = self.machines.set_clock_offset(&id, mins) {
+                out.push(Effect::Message(e));
+            }
+        }
         if let Some(services) = tab.take_services_change() {
             if let Err(e) = self.machines.set_services(&id, services) {
                 out.push(Effect::Message(e));

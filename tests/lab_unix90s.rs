@@ -158,6 +158,7 @@ fn ftp_append_and_checksum() {
                     &item,
                     legcon::model::transfer::Mode::Resume,
                     true,
+                    Default::default(),
                     ctx,
                 )
             },
@@ -210,6 +211,47 @@ fn ftp_latin1_names() {
 fn smb_samba() {
     let s = lc_smb::connect(&host(), 10139, USER, PASSWORD, &Default::default()).unwrap();
     exercise(Box::new(s), PathStyle::Dos, &["lab", "upload"], "samba");
+}
+
+#[test]
+#[ignore = "needs the lab container (lab/lab.sh up)"]
+fn smb_times_are_exact_on_an_nt_server() {
+    // Samba answers as NT does: listings carry UTC times, not the server's local clock.
+    let mut s = lc_smb::connect(&host(), 10139, USER, PASSWORD, &Default::default()).unwrap();
+    assert!(s.negotiated().exact_times(), "{:?}", s.negotiated());
+    let dir = RemotePath::parse(PathStyle::Dos, "\\lab\\upload");
+    let file = dir.join(&format!("clock-{}.txt", std::process::id()));
+    {
+        let mut w = s.open_write(&file, WriteMode::Create).unwrap();
+        w.write_all(b"what time is it").unwrap();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let e = s.stat(&file).unwrap();
+    let t = e.modified.expect("a time");
+    assert_eq!(t.precision, lc_core::TimePrecision::Exact);
+    assert!((t.unix - now).abs() < 300, "{} vs now {now}", t.unix);
+    assert_eq!(e.size, Some(15));
+    // Every entry of a folder comes through the chained 0x104 entries.
+    let names: Vec<String> = s
+        .list(&RemotePath::parse(PathStyle::Dos, "\\lab"))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    for want in ["readme.txt", "notes", "folder with spaces", "upload"] {
+        assert!(names.iter().any(|n| n == want), "{want} not in {names:?}");
+    }
+    s.remove(&file).unwrap();
+    // Check the machine's clock: an NT server needs nothing set.
+    let measured = legcon::model::clock::measure(&mut s, &dir).unwrap();
+    assert!(
+        matches!(measured, legcon::model::clock::Measured::Exact { .. }),
+        "{measured:?}"
+    );
+    lc_core::Connection::disconnect(&mut s, Duration::from_secs(5)).unwrap();
 }
 
 #[test]
@@ -403,6 +445,7 @@ fn tree_round_trip(fs: Box<dyn FileSession>, label: &str) {
                     local_dir: &local,
                     picks: &picks,
                     sizes: &[None],
+                    clock: Default::default(),
                 };
                 copy(&mut **fs.lock().unwrap(), &b, true, ctx)
             },

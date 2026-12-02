@@ -71,11 +71,23 @@ pub struct Negotiated {
     pub challenge: [u8; 8],
     pub max_buffer: usize,
     pub domain: String,
+    /// NT capabilities (`CAP_*`), from an NT LM 0.12 answer.
+    pub caps: u32,
+    /// The server's time zone in minutes west of UTC (EST is 300), when it gave one.
+    pub zone_west: Option<i16>,
 }
+
+/// The server lists with level 0x104: times as UTC FILETIMEs and 64-bit sizes.
+const CAP_NT_FIND: u32 = 0x0200;
 
 impl Negotiated {
     pub fn is_nt(&self) -> bool {
         self.dialect == "NT LM 0.12"
+    }
+
+    /// The server's listings carry exact UTC times (NT, 2000, XP, Samba), not its local clock.
+    pub fn exact_times(&self) -> bool {
+        self.is_nt() && self.caps & CAP_NT_FIND != 0
     }
 }
 
@@ -172,6 +184,8 @@ fn start(host: &str, port: u16, password: &str, opts: &Options) -> Result<SmbSes
             challenge: [0; 8],
             max_buffer: 4096,
             domain: String::new(),
+            caps: 0,
+            zone_west: None,
         },
         uid: 0,
         mid: 1,
@@ -399,6 +413,8 @@ impl SmbSession {
             challenge: [0; 8],
             max_buffer: 4096,
             domain: String::new(),
+            caps: 0,
+            zone_west: None,
         };
         match r.words.len() / 2 {
             17 => {
@@ -406,6 +422,8 @@ impl SmbSession {
                 neg.user_level = w[2] & 1 != 0;
                 neg.encrypt = w[2] & 2 != 0;
                 neg.max_buffer = u32::from_le_bytes([w[7], w[8], w[9], w[10]]) as usize;
+                neg.caps = u32::from_le_bytes([w[19], w[20], w[21], w[22]]);
+                neg.zone_west = Some(i16::from_le_bytes([w[31], w[32]]));
                 let clen = usize::from(w[33]);
                 if clen >= 8 {
                     neg.challenge.copy_from_slice(&r.bytes[..8]);
@@ -416,6 +434,7 @@ impl SmbSession {
                 neg.user_level = r.word(1) & 1 != 0;
                 neg.encrypt = r.word(1) & 2 != 0;
                 neg.max_buffer = usize::from(r.word(2));
+                neg.zone_west = Some(r.word(10) as i16);
                 let clen = usize::from(r.word(11));
                 if clen >= 8 {
                     neg.challenge.copy_from_slice(&r.bytes[..8]);
@@ -691,6 +710,64 @@ impl SmbSession {
         Ok((share.clone(), format!("\\{}", parts[1..].join("\\"))))
     }
 
+    fn entries_at(
+        &self,
+        level: u16,
+        data: &[u8],
+        count: usize,
+        out: &mut Vec<Entry>,
+    ) -> Option<String> {
+        if level == 0x104 {
+            self.entries_nt(data, count, out)
+        } else {
+            self.entries(data, count, out)
+        }
+    }
+
+    /// Level 0x104 (`SMB_FIND_FILE_BOTH_DIRECTORY_INFO`): entries chained by offset, with
+    /// UTC FILETIMEs and 64-bit sizes; the name is in the OEM set as no Unicode was asked for.
+    fn entries_nt(&self, data: &[u8], count: usize, out: &mut Vec<Entry>) -> Option<String> {
+        let mut at = 0usize;
+        let mut last = None;
+        for _ in 0..count {
+            let e = data.get(at..)?;
+            if e.len() < 94 {
+                break;
+            }
+            let u32_at = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
+            let u64_at = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
+            let next = u32_at(0) as usize;
+            let attrs = u32_at(56);
+            let len = u32_at(60) as usize;
+            let raw = e.get(94..94 + len)?;
+            let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
+            let name = self.opts.charset.decode(raw);
+            last = Some(name.clone());
+            if name != "." && name != ".." {
+                let dir = attrs & 0x10 != 0;
+                let kind = if dir {
+                    EntryKind::Folder
+                } else {
+                    EntryKind::File
+                };
+                let mut entry = Entry::new(name, kind);
+                entry.raw_name = raw.to_vec();
+                entry.size = (!dir).then(|| u64_at(40));
+                entry.dos_attributes = Some(attrs as u8);
+                entry.modified = wire::filetime(u64_at(24)).map(|unix| Timestamp {
+                    unix,
+                    precision: TimePrecision::Exact,
+                });
+                out.push(entry);
+            }
+            if next == 0 {
+                break;
+            }
+            at += next;
+        }
+        last
+    }
+
     fn entries(&self, data: &[u8], count: usize, out: &mut Vec<Entry>) -> Option<String> {
         let mut at = 0;
         let mut last = None;
@@ -739,11 +816,13 @@ impl SmbSession {
             format!("{dir}\\*")
         };
         let pattern = self.oem(&pattern)?;
+        // NT servers give level 0x104 (UTC times); level 1 has the server's local clock only.
+        let level: u16 = if self.neg.exact_times() { 0x104 } else { 1 };
         let params = Buf::default()
             .u16(0x16)
             .u16(200)
             .u16(0x0002)
-            .u16(1)
+            .u16(level)
             .u32(0)
             .sz(&pattern)
             .0;
@@ -755,14 +834,14 @@ impl SmbSession {
         let sid = u16::from_le_bytes([p[0], p[1]]);
         let mut count = usize::from(u16::from_le_bytes([p[2], p[3]]));
         let mut end = u16::from_le_bytes([p[4], p[5]]) != 0;
-        let mut last = self.entries(&d, count, &mut out);
+        let mut last = self.entries_at(level, &d, count, &mut out);
         while !end && count > 0 {
             let Some(name) = last.take() else { break };
             let name = self.oem(&name)?;
             let params = Buf::default()
                 .u16(sid)
                 .u16(200)
-                .u16(1)
+                .u16(level)
                 .u32(0)
                 .u16(0x000a)
                 .sz(&name)
@@ -773,7 +852,7 @@ impl SmbSession {
             }
             count = usize::from(u16::from_le_bytes([p[0], p[1]]));
             end = u16::from_le_bytes([p[2], p[3]]) != 0;
-            last = self.entries(&d, count, &mut out);
+            last = self.entries_at(level, &d, count, &mut out);
         }
         if !end {
             let _ = self.call(
@@ -877,6 +956,11 @@ impl Connection for SmbSession {
 }
 
 impl FileSession for SmbSession {
+    /// A server listing its local clock (level 1) said where it is in the negotiation.
+    fn clock_offset(&self) -> Option<i32> {
+        self.neg.zone_west.map(|w| -i32::from(w))
+    }
+
     fn charset(&self) -> lc_core::Charset {
         self.opts.charset
     }

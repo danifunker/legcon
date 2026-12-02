@@ -39,6 +39,37 @@ pub struct Summary {
     pub failed: Vec<(String, String)>,
 }
 
+/// How a machine's own clock times (a listing's time with no zone) become UTC (D53).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Clock {
+    /// Convert them at all (SMB for now); otherwise they are kept as the listing gave them.
+    pub convert: bool,
+    /// The machine's clock ahead of UTC in minutes, measured or set; else what the protocol
+    /// says (SMB's negotiation), else this computer's own time zone.
+    pub ahead_mins: Option<i32>,
+}
+
+impl Clock {
+    /// `t` as seconds since 1970 in UTC.
+    pub fn utc(self, fs: &dyn FileSession, t: lc_core::Timestamp) -> i64 {
+        if !self.convert || t.precision == lc_core::TimePrecision::Exact {
+            return t.unix;
+        }
+        match self.ahead_mins.or_else(|| fs.clock_offset()) {
+            Some(m) => t.unix - i64::from(m) * 60,
+            None => this_computer_utc(t.unix),
+        }
+    }
+}
+
+/// A wall-clock time (kept as if UTC) read in this computer's time zone, summer time included.
+pub fn this_computer_utc(wall: i64) -> i64 {
+    use chrono::TimeZone;
+    chrono::DateTime::from_timestamp(wall, 0)
+        .and_then(|d| chrono::Local.from_local_datetime(&d.naive_utc()).earliest())
+        .map_or(wall, |d| d.timestamp())
+}
+
 /// One queue entry: a file to copy, or a folder to make on the target side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -46,7 +77,7 @@ pub struct Item {
     pub remote: RemotePath,
     pub local: PathBuf,
     pub size: Option<u64>,
-    /// The remote file's modification time (seconds since 1970), when known.
+    /// The remote file's modification time (seconds since 1970, UTC), when known.
     pub modified: Option<i64>,
     /// A folder to create on the target side, not a file to copy.
     pub folder: bool,
@@ -131,6 +162,7 @@ fn walk_remote(
     remote: RemotePath,
     local: PathBuf,
     out: &mut Vec<Step>,
+    clock: Clock,
     ctx: &JobCtx,
 ) -> anyhow::Result<()> {
     ctx.check_cancel()?;
@@ -146,11 +178,11 @@ fn walk_remote(
             local.join(super::names::to_local(&e.name)),
         );
         if e.is_folder() {
-            walk_remote(fs, r, l, out, ctx)?;
+            walk_remote(fs, r, l, out, clock, ctx)?;
         } else if e.kind == lc_core::EntryKind::File || e.kind == lc_core::EntryKind::Other {
             out.push(Item {
                 size: e.size,
-                modified: e.modified.map(|t| t.unix),
+                modified: e.modified.map(|t| clock.utc(fs, t)),
                 ..step(Direction::Download, r, l, false)
             });
         }
@@ -218,6 +250,7 @@ pub struct Batch<'a> {
     pub local_dir: &'a Path,
     pub picks: &'a [Pick],
     pub sizes: &'a [Option<u64>],
+    pub clock: Clock,
 }
 
 /// A batch walked into queue items.
@@ -327,7 +360,7 @@ pub fn plan(fs: &mut dyn FileSession, b: &Batch, ctx: &JobCtx) -> anyhow::Result
             ),
         };
         match (dir, p.is_dir) {
-            (Direction::Download, true) => walk_remote(fs, r, l, &mut steps, ctx)?,
+            (Direction::Download, true) => walk_remote(fs, r, l, &mut steps, b.clock, ctx)?,
             (Direction::Upload, true) => walk_local(l, r, &mut steps, &to_remote, ctx)?,
             _ => {
                 // A picked file's date (and size, if the pane had none) come from the machine.
@@ -337,7 +370,7 @@ pub fn plan(fs: &mut dyn FileSession, b: &Batch, ctx: &JobCtx) -> anyhow::Result
                 };
                 steps.push(Item {
                     size: size.or(st.as_ref().and_then(|e| e.size)),
-                    modified: st.and_then(|e| e.modified).map(|t| t.unix),
+                    modified: st.and_then(|e| e.modified).map(|t| b.clock.utc(fs, t)),
                     ..step(dir, r, l, false)
                 })
             }
@@ -444,7 +477,7 @@ pub fn copy(
             sum.skipped.push(item.name());
             continue;
         }
-        match copy_item(fs, item, Mode::Overwrite, false, ctx) {
+        match copy_item(fs, item, Mode::Overwrite, false, b.clock, ctx) {
             Ok(c) if !item.folder => {
                 sum.files += 1;
                 sum.bytes += c.bytes;
@@ -509,6 +542,7 @@ pub fn copy_item(
     item: &Item,
     mode: Mode,
     sum: bool,
+    clock: Clock,
     ctx: &JobCtx,
 ) -> anyhow::Result<Copied> {
     ctx.check_cancel()?;
@@ -532,7 +566,7 @@ pub fn copy_item(
         bail!("{why}");
     }
     if mode == Mode::IfDifferent && item.exists.is_some() {
-        if let Some(how) = same_as_target(fs, item, ctx)? {
+        if let Some(how) = same_as_target(fs, item, clock, ctx)? {
             return Ok(Copied {
                 same: Some(how),
                 bytes: 0,
@@ -622,6 +656,7 @@ pub fn copy_item(
 pub fn same_as_target(
     fs: &mut dyn FileSession,
     item: &Item,
+    clock: Clock,
     ctx: &JobCtx,
 ) -> anyhow::Result<Option<String>> {
     ctx.set_phase(format!("Comparing {}", item.name()));
@@ -643,11 +678,13 @@ pub fn same_as_target(
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64);
-    Ok(match (here_time, there.modified.map(|t| t.unix)) {
-        // FAT keeps dates to two seconds.
-        (Some(a), Some(b)) if (a - b).abs() <= 2 => Some("same size and date".into()),
-        _ => None,
-    })
+    Ok(
+        match (here_time, there.modified.map(|t| clock.utc(fs, t))) {
+            // FAT keeps dates to two seconds.
+            (Some(a), Some(b)) if (a - b).abs() <= 2 => Some("same size and date".into()),
+            _ => None,
+        },
+    )
 }
 
 /// Why an upload stopped: the machine would not open the target, or the copy failed after.
@@ -728,6 +765,32 @@ fn verify(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_machines_own_clock_becomes_utc_only_when_asked() {
+        use lc_core::{TimePrecision, Timestamp};
+        let fs = lc_core::memory::MemoryFs::new(lc_core::PathStyle::Unix, "/");
+        let wall = Timestamp {
+            unix: 1_000_000,
+            precision: TimePrecision::LocalUnknownZone,
+        };
+        assert_eq!(
+            Clock::default().utc(&fs, wall),
+            1_000_000,
+            "other protocols: unchanged"
+        );
+        let set = Clock {
+            convert: true,
+            ahead_mins: Some(120),
+        };
+        assert_eq!(set.utc(&fs, wall), 1_000_000 - 7200);
+        // Nothing set and nothing said: this computer's own zone.
+        let here = Clock {
+            convert: true,
+            ahead_mins: None,
+        };
+        assert_eq!(here.utc(&fs, wall), this_computer_utc(1_000_000));
+    }
+
     use super::*;
     use crate::model::job::{Job, NoNotify};
     use lc_core::memory::MemoryFs;
@@ -765,6 +828,7 @@ mod tests {
                 local_dir: &local,
                 picks: &picks,
                 sizes: &sizes,
+                clock: Default::default(),
             };
             plan(fs, &b, ctx)
         })
@@ -773,7 +837,9 @@ mod tests {
 
     fn run(fs: &MemoryFs, item: &Item, mode: Mode) -> anyhow::Result<Copied> {
         let item = item.clone();
-        in_job(fs, move |fs, ctx| copy_item(fs, &item, mode, true, ctx))
+        in_job(fs, move |fs, ctx| {
+            copy_item(fs, &item, mode, true, Clock::default(), ctx)
+        })
     }
 
     fn remote(fs: &MemoryFs, path: &str) -> Vec<u8> {

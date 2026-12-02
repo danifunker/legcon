@@ -32,6 +32,9 @@ pub struct MemoryFs {
     pub dropped: Arc<std::sync::atomic::AtomicBool>,
     /// How many pings the server has answered.
     pub pings: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set to give every entry the time now, as a server would: its clock this many seconds
+    /// ahead of UTC, listed with this precision (exact UTC, or its local clock).
+    pub clock: Arc<Mutex<Option<(i64, crate::TimePrecision)>>>,
     /// Set to act as a server that stopped answering: listings wait until it is cleared.
     pub stall: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -48,6 +51,7 @@ impl MemoryFs {
             dropped: Arc::default(),
             pings: Arc::default(),
             stall: Arc::default(),
+            clock: Arc::default(),
         };
         fs.add_folder(home);
         fs
@@ -174,6 +178,15 @@ impl FileSession for MemoryFs {
                     }
                 };
                 e.mode = Some(if e.is_folder() { 0o755 } else { 0o644 });
+                if let Some((ahead, precision)) = *self.clock.lock().unwrap() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    e.modified = Some(crate::Timestamp {
+                        unix: now + ahead,
+                        precision,
+                    });
+                }
                 out.push(e);
             }
         }

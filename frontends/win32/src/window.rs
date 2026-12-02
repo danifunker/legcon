@@ -1325,7 +1325,7 @@ fn draw_tab(d: &DRAWITEMSTRUCT) {
 }
 
 fn tab_menu(tab: usize) {
-    let Some((hwnd, id, current, keys, rsh)) = with(|s| {
+    let Some((hwnd, id, current, keys, rsh, clock)) = with(|s| {
         let t = s.app.tab(tab.checked_sub(FIRST_CONN)?)?;
         Some((
             s.window,
@@ -1333,6 +1333,7 @@ fn tab_menu(tab: usize) {
             t.color(),
             t.can_set_up_key_login(),
             (t.can_set_up_rsh_trust(), t.can_check_rsh()),
+            t.can_check_clock(),
         ))
     })
     .flatten() else {
@@ -1377,6 +1378,13 @@ fn tab_menu(tab: usize) {
             95,
             windows::core::PCWSTR(check_label.as_ptr()),
         );
+        let clock_label = ui::wide("Check the machine's clock");
+        let _ = AppendMenuW(
+            menu,
+            grey(clock),
+            94,
+            windows::core::PCWSTR(clock_label.as_ptr()),
+        );
         let settings = ui::wide("Settings...");
         let _ = AppendMenuW(
             menu,
@@ -1411,6 +1419,10 @@ fn tab_menu(tab: usize) {
             conn::Action::SetUpRshTrust,
         )),
         95 => dispatch(app::Action::Conn(tab - FIRST_CONN, conn::Action::CheckRsh)),
+        94 => dispatch(app::Action::Conn(
+            tab - FIRST_CONN,
+            conn::Action::CheckClock,
+        )),
         c if (100..100 + TabColor::ALL.len()).contains(&c) => {
             dispatch(app::Action::SetColor(id, TabColor::ALL[c - 100]))
         }

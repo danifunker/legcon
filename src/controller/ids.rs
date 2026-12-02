@@ -82,6 +82,7 @@ pub const MS_RECONNECT: &str = "machine.reconnect";
 pub const MS_RESUME_QUEUE: &str = "machine.resume_queue";
 pub const MS_KEEPALIVE: &str = "machine.keepalive";
 pub const MS_IDLE_LOGOFF: &str = "machine.idle_logoff";
+pub const MS_CLOCK: &str = "machine.clock";
 
 // The Transfers tab (controller::connection::transfers).
 pub const QUEUE_LIST: &str = "transfers.list";

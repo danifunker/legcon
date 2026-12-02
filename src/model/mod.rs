@@ -1,6 +1,7 @@
 //! The model: machines, settings, sessions, local files and jobs. No UI.
 
 pub mod appledouble;
+pub mod clock;
 pub mod config;
 pub mod job;
 pub mod keystore;
